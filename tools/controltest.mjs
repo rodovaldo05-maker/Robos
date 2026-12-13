@@ -2,7 +2,8 @@
 // teclado e qualidade adaptativa. Verifica: trava de mira + joystick para frente, pernas após dash (botão e gesto),
 // ações em movimento (pulo, ataque, defesa, mira, troca, habilidade) sem travar o movimento nem as pernas,
 // empurrar a pilha de caixas (física estável, sem afundar nem explodir) e a resolução adaptativa (cai com
-// quadros lentos e volta quando o desempenho volta).
+// quadros lentos e volta quando o desempenho volta) e a recuperação contextual de queda (chão, parede, rampa,
+// escada, destroços com rastejo e perna danificada).
 // Uso: node tools/controltest.mjs [saida_dir]   ·   ONLY=lock,dash,...  roda só os cenários listados
 import { chromium } from 'playwright';
 import http from 'node:http';
@@ -131,6 +132,8 @@ const want = (k) => !ONLY || ONLY.includes(k);
 log('treinamento');
 await T(() => window.__game.startMode('training'));
 await ready();
+// EVAL=arquivo.js: avalia um script de depuração no jogo (com o auxiliar T) e imprime o resultado
+if (process.env.EVAL) console.error('EVAL ' + JSON.stringify(await page.evaluate(fs.readFileSync(process.env.EVAL, 'utf8'))));
 
 // ---------- 1) trava de mira + joystick ----------
 if (want('lock')) {
@@ -318,6 +321,373 @@ if (want('props')) {
   Rz.scenarios.props.wall = wall;
   check('bloco pesado: robô para contra ele', wall.dist < 3 && Math.hypot(blk1[0] - blk0[0], blk1[1] - blk0[1]) < 0.6, { dist: wall.dist, blk0, blk1 });
   check('bloco pesado: empurrando parado, nenhuma perna esticada (afastamento < 1,1 m)', wall.maxOff < 1.1, wall);
+}
+
+// ---------- 4b) desarmado: combo de 6 golpes (Bíblia cap. 17) ----------
+if (want('unarmed')) {
+  log('cenário: desarmado');
+  await ready(1.5, 30);
+  await page.keyboard.press('Digit4'); await T(() => T.step(45));
+  const sw = await T(() => { const a = window.__game.player; return { wi: a.wi, unarmed: !!a.weapon.unarmed, inHand: a.weapons.filter((w) => w.inHand).length, act: a.act && a.act.kind }; });
+  await T(() => { const a = window.__game.player; window.__strikes = []; const o = a._startStrike.bind(a); a._startStrike = (d) => { window.__strikes.push([a.time, d.id]); o(d); }; });
+  await page.keyboard.down('KeyJ'); await T(() => T.step(70)); await page.keyboard.up('KeyJ'); await T(() => T.step(60));
+  const hold = await T(() => { const a = window.__game.player, A = a.anim, s = window.__strikes; return { strikes: s.map((x) => x[1]), gaps: s.slice(1).map((x, i) => Math.round((x[0] - s[i][0]) * 60)), feet: ['L', 'R'].map((k) => A.feet[k].planted && !A.feet[k].kick && !A.feet[k].ret), act: a.act && a.act.kind, mode: a.S.mode }; });
+  await T(() => { window.__strikes.length = 0; });
+  await joyHold(0, 1); await T(() => T.step(20));
+  await page.keyboard.down('KeyJ'); const walk = await T(() => T.run(90)); await page.keyboard.up('KeyJ');
+  walk.n = await T(() => window.__strikes.length);
+  await up(1); await T(() => T.step(60));
+  const walkEnd = await T(() => { const A = window.__game.player.anim; return ['L', 'R'].map((k) => A.feet[k].planted && !A.feet[k].kick && !A.feet[k].ret); });
+  // defesa cancela só a recuperação; volta para a lâmina
+  await page.keyboard.press('Digit1'); await T(() => T.step(60));
+  const back = await T(() => { const a = window.__game.player; return { wi: a.wi, def: a.weapon.def.id, inHand: a.weapon.inHand }; });
+  Rz.scenarios.unarmed = { sw, hold, walk, walkEnd, back };
+  check('desarmado: tecla 4 troca para punhos sem arma na mão', sw.wi === 3 && sw.unarmed && sw.inHand === 0 && !sw.act, sw);
+  check('desarmado: ordem do combo do Vanguard', hold.strikes.slice(0, 7).join() === 'soco_e,soco_d,chute_lat,cruzado,chute_fr,hidraulico,soco_e', hold.strikes);
+  check('desarmado: cadência 6+3 (7 a 9 ticks entre golpes)', hold.gaps.length >= 6 && hold.gaps.every((g) => g >= 7 && g <= 9), hold.gaps);
+  check('desarmado: após o combo os dois pés voltam a apoiar', hold.feet.every(Boolean) && !hold.act && hold.mode === 'ground', hold);
+  check('desarmado: anda enquanto golpeia (pernas não param)', walk.dist > 2 && walk.steps.L + walk.steps.R >= 3 && walk.n >= 6, { dist: walk.dist, steps: walk.steps, n: walk.n });
+  check('desarmado: pés apoiados depois de golpear andando', walkEnd.every(Boolean), walkEnd);
+  check('desarmado: volta para a lâmina (tecla 1)', back.wi === 0 && back.def === 'lamina' && back.inHand, back);
+}
+
+// ---------- 4b2) defesa perfeita, contra-ataque e emote (Bíblia cap. 19, 20) ----------
+if (want('parry')) {
+  log('cenário: defesa perfeita e contra-ataque');
+  await ready(0, 5.6, Math.PI);
+  await page.keyboard.press('Digit4'); await T(() => T.step(40));
+  await T(() => { const g = window.__game, a = g.player; window.__pe = []; const o = a.events.push.bind(a.events); a.events.push = (...e) => { for (const x of e) if (/parry|counter|strikeHit|hurt/.test(x.type)) window.__pe.push([a.tk, x.type, x.v || x.kind || x.name || '', a.parryArm, a.lastPressTk, a.S.defending]); return o(...e); }; window.__dm = g.enemies.find((e) => e.isDummy && Math.abs(e.base.z - 4) < 0.1 && Math.abs(e.base.x) < 0.1); window.__dm.ramCd = 0; window.__dmHp0 = window.__dm.hp; });
+  // guarda perto do alvo: ele ataca com o aríete (aviso de 36 ticks)
+  await page.keyboard.down('KeyC');
+  const tele = await T(() => { let n = 0; while (!window.__dm.swing && n < 240) { T.step(1); n++; } return { n, f: window.__dm.swing ? window.__dm.swing.f : null }; });
+  await page.keyboard.up('KeyC'); await T(() => T.step(1));
+  // nova pressão ~3 ticks antes do contato real (o aríete estende do F36 e toca o robô por volta do F40)
+  await T(() => { const w = window.__dm.swing; let n = 0; while (w && w.f < 37 && n < 60) { T.step(1); n++; } });
+  const pre = await T(() => ({ f: window.__dm.swing && window.__dm.swing.f, tk: window.__game.player.tk }));
+  await page.keyboard.down('KeyC'); await T(() => T.step(8)); await page.keyboard.up('KeyC'); await T(() => T.step(1));
+  const par = await T(() => { const a = window.__game.player; return { pre: 0, ev: window.__pe.slice(), tok: !!a.counterTok, hud: a.hud().counter, hp: +a.sys.hp.toFixed(1) }; });
+  await page.keyboard.press('KeyJ'); await T(() => T.step(30));
+  const ctr = await T(() => ({ ev: window.__pe.slice(), dmg: +(window.__dmHp0 - window.__dm.hp).toFixed(1), act: window.__game.player.act && window.__game.player.act.kind }));
+  // emote: G inicia "Venha enfrentar"; mover cancela no mesmo tick
+  await T(() => T.step(60));
+  await page.keyboard.press('KeyG'); await T(() => T.step(20));
+  const emo = await T(() => { const a = window.__game.player; return { act: a.act && a.act.kind, name: a.act && a.act.name }; });
+  await page.keyboard.down('KeyW'); await T(() => T.step(2)); await page.keyboard.up('KeyW');
+  const emoEnd = await T(() => { const a = window.__game.player; return { act: a.act && a.act.kind, cd: +a.emoteCd.toFixed(1) }; });
+  await T(() => T.step(30));
+  Rz.scenarios.parry = { tele, par, ctr, emo, emoEnd };
+  check('alvo de treino ataca quem fica em guarda perto (aviso)', tele.f != null, tele);
+  check('defesa perfeita: aparo registrado e oportunidade aberta', par.ev.some((e) => e[1] === 'parry') && par.tok && par.hud && par.hud.ok, { ...par, pre });
+  check('contra-ataque: Reversão Mecânica acerta o alvo (soco + chute)', ctr.ev.some((e) => e[1] === 'counter' && e[2] === 'unarmed') && ctr.ev.filter((e) => e[1] === 'strikeHit').length >= 2 && ctr.dmg > 0, ctr);
+  check('emote: G inicia "Venha enfrentar"', emo.act === 'emote' && emo.name === 'venha_enfrentar', emo);
+  check('emote: movimento cancela no mesmo tick, recarga de 15 s', emoEnd.act !== 'emote' && emoEnd.cd > 13, emoEnd);
+  await page.keyboard.press('Digit1'); await T(() => T.step(60));
+}
+
+// ---------- 4b2) finalização: Protocolo de Desativação (Bíblia cap. 21; ficha G) ----------
+if (want('finisher')) {
+  log('cenário: finalização');
+  const setup = async (x, z, hp, wkey) => {
+    await ready(x, z, Math.PI);
+    await page.keyboard.press(wkey); await T(() => T.step(70));
+    await T(([hp]) => { const g = window.__game, a = g.player; window.__fe = []; if (!a.__finHook) { a.__finHook = true; const o = a.events.push.bind(a.events); a.events.push = (...e) => { for (const x of e) if (/finisher|strikeHit|swapLock/.test(x.type)) window.__fe.push([a.tk, x.type, x.name || x.phase || x.why || '', a.act ? Math.round(a.act.frame) : -1]); return o(...e); }; }
+      const dm = window.__dm = g.enemies.filter((e) => e.isDummy).sort((p, q) => p.base.distanceTo(a.S.pos) - q.base.distanceTo(a.S.pos))[0];
+      dm.swing = null; dm.ramCd = 99; dm.replyT = -1; dm.hp = hp; }, [hp]);
+    await T(() => T.step(2));
+  };
+  // alvo saudável: sem FINALIZAR
+  await setup(0, 5.4, 600, 'Digit4');
+  const healthy = await T(() => { const a = window.__game.player; return { fin: !!a.finishTarget, int: a.hud().interact }; });
+  // HP crítico (10%): INTERAGIR vira FINALIZAR; executa desarmado
+  await T(() => { window.__dm.hp = 60; T.step(2); });
+  const cand = await T(() => { const a = window.__game.player; return { fin: !!a.finishTarget, int: a.hud().interact, dist: +a._targetDist(window.__dm).toFixed(2) }; });
+  await page.keyboard.press('KeyF');
+  const run = await T(() => {
+    const a = window.__game.player, dm = window.__dm, b = a.rig.bones, out = { maxJump: 0, frames: {}, plate: {}, steps: 0 };
+    const sock = (n) => dm.finisherSocket(n, new (a.S.pos.constructor)());
+    let prev = a.S.pos.clone(), n = 0;
+    while (n < 260) {
+      T.step(1); n++;
+      const p = a.S.pos; out.maxJump = Math.max(out.maxJump, Math.hypot(p.x - prev.x, p.z - prev.z)); prev.copy(p);
+      const f = a.act && a.act.kind === 'finisher' ? Math.round(a.act.frame) : null;
+      if (f === 44) out.frames.punchL = +b.hand_L.getWorldPosition(new (p.constructor)()).distanceTo(sock('front_l')).toFixed(2);
+      if (f === 59) out.frames.punchR = +b.hand_R.getWorldPosition(new (p.constructor)()).distanceTo(sock('front_r')).toFixed(2);
+      if (f === 99) out.frames.kick = +b.foot_R.getWorldPosition(new (p.constructor)()).distanceTo(sock('kick')).toFixed(2);
+      if (f === 157) out.plate.pull = +dm.pull.toFixed(2);
+      if (f === 150) { out.frames.grab = +b.hand_L.getWorldPosition(new (p.constructor)()).distanceTo(sock('plate')).toFixed(2); }
+      if (f === 170) out.plate.held = !!(dm.plateFree && dm.plateFree.held);
+      if (f === 32) out.frames.dist32 = +Math.hypot(dm.base.x - p.x, dm.base.z - p.z).toFixed(2);
+      if (f === 110) out.frames.sag = +dm.sag.toFixed(3);
+      if (f === 215) out.plate.dropped = !!(dm.plateFree && !dm.plateFree.held);
+    }
+    out.ev = window.__fe.slice(); out.alive = dm.alive; out.hp = dm.hp; out.shut = dm.shutT; out.act = a.act && a.act.kind; out.res = !!dm.finisherBy;
+    out.plateRest = !!(dm.plateFree && dm.plateFree.rest); out.unarmed = a.S.unarmed;
+    return out;
+  });
+  // armado (fuzil): a arma vai ao encaixe e volta; abortar antes do commit libera o alvo com o HP real
+  await T(() => T.step(400));   // o alvo se reergue
+  await setup(0, 5.4, 60, 'Digit2');
+  await page.keyboard.press('KeyF');
+  const armed = await T(() => { const a = window.__game.player; let n = 0, mid = null; while (n < 260) { T.step(1); n++; if (a.act && Math.round(a.act.frame) === 80) mid = { inHand: a.weapon.inHand, unarmed: a.S.unarmed }; } return { mid, inHand: a.weapon.inHand, ev: window.__fe.slice(), alive: window.__dm.alive }; });
+  await T(() => T.step(400));
+  await setup(0, 5.4, 60, 'Digit4');
+  await page.keyboard.press('KeyF');
+  const abort = await T(() => {
+    const g = window.__game, a = g.player, dm = window.__dm; let n = 0;
+    while (n < 70) { T.step(1); n++; }
+    const hp0 = dm.hp;
+    g.combat.deliver(a, { damage: 40, stab: 45, dir: a.forward().negate(), point: a.center.clone(), kind: 'impact', team: 'enemy', owner: null, hitId: 'teste_abort' });
+    T.step(2);
+    return { ev: window.__fe.slice(), act: a.act && a.act.kind, alive: dm.alive, hp: dm.hp, hp0, res: !!dm.finisherBy, mode: a.S.mode };
+  });
+  await T(() => T.step(120));
+  if (process.env.FIN_SHOTS) {   // quadros-chave renderizados (validação visual; câmera do jogo)
+    await T(() => T.step(300));
+    await setup(0, 5.4, 60, 'Digit4');
+    await page.keyboard.press('KeyF'); await T(() => T.step(1));
+    for (const fr of process.env.FIN_SHOTS.split(',').map(Number)) {
+      await T(([fr]) => { const g = window.__game, a = g.player; let n = 0; while (a.act && a.act.kind === 'finisher' && a.act.frame < fr && n < 300) { T.step(1); n++; } }, [fr]);
+      await shot(`fin_${String(fr).padStart(3, '0')}.png`);
+    }
+  }
+  Rz.scenarios.finisher = { healthy, cand, run, armed, abort };
+  const hits = run.ev.filter((e) => e[1] === 'strikeHit').length;
+  check('finalização: alvo saudável não oferece FINALIZAR', !healthy.fin && healthy.int !== 'FINALIZAR', healthy);
+  check('finalização: HP <= 12% a até 2 m mostra FINALIZAR', cand.fin && cand.int === 'FINALIZAR', cand);
+  check('finalização: aproximação por passos (sem teleporte) e distância ideal', run.maxJump < 0.08 && Math.abs(run.frames.dist32 - 0.95) < 0.2, { maxJump: run.maxJump, dist32: run.frames.dist32 });
+  check('finalização: socos, chute e golpe hidráulico por contato real; commit destrói uma vez', hits >= 4 && run.ev.filter((e) => e[1] === 'finisherCommit').length === 1 && !run.alive && run.shut >= 0, { hits, ev: run.ev });
+  check('finalização: mãos/pé alcançam os pontos do alvo (IK)', run.frames.punchL < 0.2 && run.frames.punchR < 0.2 && run.frames.kick < 0.3 && run.frames.grab < 0.16, run.frames);
+  check('finalização: placa tracionada, arrancada, segura e solta', run.plate.pull > 0.3 && run.plate.held && run.plate.dropped, run.plate);
+  check('finalização: termina em guarda e libera a reserva', run.act == null && !run.res, { act: run.act, res: run.res });
+  check('finalização armada: arma ao encaixe e de volta à mão', armed.mid && !armed.mid.inHand && armed.mid.unarmed && armed.inHand && !armed.alive && armed.ev.filter((e) => e[1] === 'swapLock').length >= 2, armed);
+  check('finalização: impacto forte antes do commit aborta, alvo vivo com HP real e reserva liberada', abort.ev.some((e) => e[1] === 'finisherAbort') && abort.alive && abort.hp >= 1 && abort.hp <= abort.hp0 && !abort.res, abort);
+  await page.keyboard.press('Digit1'); await T(() => T.step(60));
+}
+
+// ---------- 4c) armas: cargas, cadência e recarga (Bíblia cap. 18) ----------
+if (want('reload')) {
+  log('cenário: cargas e recarga');
+  await ready(1.5, 30);
+  await page.keyboard.press('Digit1'); await T(() => T.step(60));
+  // cenários anteriores gastam cargas: começa com tudo cheio
+  await T(() => { for (const w of window.__game.player.weapons) if (w.def.ammo) { w.ammo = w.def.ammo; w.reloadF = null; w.reloadPhase = null; } });
+  await T(() => { const a = window.__game.player; window.__ev = []; const o = a.events.push.bind(a.events); a.events.push = (...e) => { for (const x of e) if (/swing|fire|reload/.test(x.type)) window.__ev.push([Math.round(a.time * 60), x.type, x.phase || x.kind || x.name]); return o(...e); }; });
+  await page.keyboard.down('KeyJ'); await T(() => T.step(150)); await page.keyboard.up('KeyJ'); await T(() => T.step(10));
+  const blade = await T(() => { const a = window.__game.player, ev = window.__ev.filter((e) => e[1] === 'swing'); return { n: ev.length, gaps: [...new Set(ev.slice(1).map((e, i) => e[0] - ev[i][0]))], ammo: a.weapons[0].ammo }; });
+  await page.keyboard.press('KeyJ'); await T(() => T.step(40));
+  const mid = await T(() => { const a = window.__game.player; return { act: a.act && a.act.kind, ammo: a.weapons[0].ammo, phase: a.weapons[0].reloadPhase }; });
+  // troca no meio da recarga: preserva fase, cargas não voltam
+  await page.keyboard.press('Digit2'); await T(() => T.step(70));
+  const swapped = await T(() => { const a = window.__game.player; return { wi: a.wi, bladeAmmo: a.weapons[0].ammo, bladePhase: a.weapons[0].reloadPhase, rifleAmmo: a.weapons[1].ammo }; });
+  await page.keyboard.press('Digit1'); await T(() => T.step(70));
+  await page.keyboard.press('KeyJ'); await T(() => T.step(80));
+  const done = await T(() => { const a = window.__game.player, r = window.__ev.filter((e) => e[1] === 'reload'); return { ammo: a.weapons[0].ammo, act: a.act && a.act.kind, phases: r.map((e) => e[2]), cells: a.weapons.map((w) => w.cellAt) }; });
+  Rz.scenarios.reload = { blade, mid, swapped, done };
+  check('lâmina: 12 cortes até esgotar, um a cada 9 ticks', blade.n === 12 && blade.gaps.length === 1 && blade.gaps[0] === 9 && blade.ammo === 0, blade);
+  check('lâmina vazia: ATAQUE inicia a recarga', mid.act === 'reload' && mid.ammo === 0 && !!mid.phase, mid);
+  check('troca no meio da recarga: cargas não voltam, fase preservada, fuzil intacto', swapped.wi === 1 && swapped.bladeAmmo === 0 && !!swapped.bladePhase && swapped.rifleAmmo === 24, swapped);
+  check('recarga retomada termina com 12 cargas (READY uma vez)', done.ammo === 12 && done.phases.filter((p) => p === 'READY').length === 1 && done.phases.includes('retoma'), done);
+  check('células de volta às armas (sem duplicar)', done.cells.every((c) => c === 'weapon' || c == null), done.cells);
+}
+
+// ---------- 6) queda e recuperação contextual (cap. 05) ----------
+if (want('recovery')) {
+  log('cenário: recuperação contextual');
+  const knock = (x, z, yaw, dir, opts = {}) => T(([x, z, yaw, dir, opts]) => {
+    const g = window.__game, a = g.player, S = a.S, V = S.pos.constructor;
+    T.ready(1.5, 30, yaw);
+    const h = g.world.raycast(new V(x, 6, z), new V(0, -1, 0), 10, { ignore: (c) => c.tag === 'actor' });
+    S.pos.set(x, h ? h.point.y + 0.02 : 0.02, z); S.vel.set(0, 0, 0); a.anim.initialized = false; T.step(12);
+    if (opts.leg) a.sys.condition['perna_' + opts.leg] = 10;
+    const ev = []; const evs = a.events; const push0 = evs.push.bind(evs);
+    evs.push = (...e) => { for (const x of e) if (['recoverStart', 'recovered', 'supportTest', 'recoverCrawl', 'knockdown'].includes(x.type)) ev.push({ ...x, pos: undefined, point: undefined }); return push0(...e); };
+    a._knockdown(new V(dir[0], 0, dir[1]).normalize(), opts.st || 60, { point: a.center.clone(), launch: opts.launch ?? 2.5 });
+    if (opts.soft) a.rd.start(new V(dir[0] * opts.soft, 0.4, dir[1] * opts.soft), [], 0.5);   // tropeço: queda no lugar
+    const P = (o) => [o.x, o.y, o.z].every(Number.isFinite);
+    const pel = a.rig.bones.pelvis, hb = { L: a.rig.bones.hand_L, R: a.rig.bones.hand_R }, fb = { L: a.rig.bones.foot_L, R: a.rig.bones.foot_R };
+    const r = { ticks: 0, recT: null, maxJump: 0, nan: false, handErr: 0, handSlide: 0, lockN: 0, legBack: null, thrust: 0, supY: {}, minFoot: 9, rejectedOnHand: false, kinds: {} };
+    const prev = new V(), tmp = new V(), hp = { L: null, R: null };
+    let started = false, recF = 0;
+    for (let i = 0; i < 900; i++) {
+      T.step(1);
+      r.ticks++;
+      const R = a.anim.recovery;
+      if (S.mode === 'recover' && R) {
+        if (!started) { started = true; r.ctx = R.ctx.kind; r.cls = R.cls; r.slope = +(R.ctx.slope / Math.PI * 180).toFixed(1); r.crawl = 0; r.wall = !!R.wall; r.y0 = +R.origin.y.toFixed(2); pel.getWorldPosition(prev); }
+        recF++;
+        pel.getWorldPosition(tmp); r.maxJump = Math.max(r.maxJump, tmp.distanceTo(prev)); prev.copy(tmp);
+        r.thrust = Math.max(r.thrust, a.anim.recoveryThrust || 0); if (R.crawl) r.crawl = R.crawl.cycles + (R.crawl.active ? 0.5 : 0);
+        for (const s of ['L', 'R']) {
+          const sp = R.sup[s === 'L' ? 'lh' : 'rh'];
+          hb[s].getWorldPosition(tmp);
+          if (!P(tmp)) r.nan = true;
+          if (sp && sp.has && sp.stepK >= 1 && R.frame > 32 && R.frame < 44 && R.armDamaged !== s && !sp.weak) {
+            r.handErr = Math.max(r.handErr, tmp.distanceTo(R.hT[s])); r.lockN++;
+            if (hp[s]) r.handSlide = Math.max(r.handSlide, tmp.distanceTo(hp[s])); hp[s] = (hp[s] || new V()).copy(tmp);
+            if (sp.col && sp.col.material && sp.col.material.support < a.ch.mass * 9.81 * 0.35 && !sp.weak) r.rejectedOnHand = true;
+            r.supY['h' + s] = +sp.last.y.toFixed(2);
+          } else hp[s] = null;
+          const fs = R.sup[s === 'L' ? 'lf' : 'rf'];
+          if (fs && fs.has) r.supY['f' + s] = +fs.last.y.toFixed(2);
+        }
+        if (opts.leg && R.frame > 68 && R.frame < 74 && r.legBack == null) {
+          const sy = Math.sin(R.yaw), cy = Math.cos(R.yaw), o = (b) => { b.getWorldPosition(tmp); return (tmp.x - R.origin.x) * sy + (tmp.z - R.origin.z) * cy; };
+          r.legBack = +(o(fb[opts.leg === 'L' ? 'R' : 'L']) - o(fb[opts.leg])).toFixed(2);
+        }
+      }
+      if (started && S.mode === 'ground') { r.recT = recF; break; }
+    }
+    T.step(30);
+    // chão sob a cápsula (raio 0,35): de pé na borda de um destroço também conta
+    const gh = g.world.sphereCast(new V(S.pos.x, S.pos.y + 1.5, S.pos.z), new V(0, -1, 0), 0.35, 4, { ignore: (c) => c.tag === 'actor' });
+    r.endGroundErr = gh ? +Math.abs(S.pos.y - (S.pos.y + 1.5 - gh.dist - 0.35)).toFixed(3) : null;
+    r.mode = S.mode; r.endPos = [+S.pos.x.toFixed(2), +S.pos.y.toFixed(2), +S.pos.z.toFixed(2)];
+    r.maxJump = +r.maxJump.toFixed(3); r.handErr = +r.handErr.toFixed(3); r.handSlide = +r.handSlide.toFixed(3);
+    r.events = ev.map((e) => e.type + (e.ctx ? ':' + e.ctx : '') + (e.why ? ':' + e.why + '/' + e.mat : ''));
+    evs.push = push0;
+    if (opts.leg) a.sys.condition['perna_' + opts.leg] = 100;
+    return r;
+  }, [x, z, yaw, dir, opts]);
+  const C = {};
+  C.chao = await knock(1.5, 30, Math.PI, [0, 1]);
+  C.chaoFrente = await knock(1.5, 30, Math.PI, [0, -1]);
+  C.rampa = await knock(-31, 21, -Math.PI / 2, [1, 0], { soft: 0.3 });
+  C.escada = await knock(-38, 32.4, 0, [0, -1], { st: 40, launch: 1.2 });
+  C.destrocos = await knock(-11.5, 39.6, 0, [0, 1], { st: 50, launch: 1.6 });
+  C.perna = await knock(1.5, 30, Math.PI, [0, 1], { leg: 'L' });
+  C.parede = await knock(-22, 25.5, Math.PI / 2, [1, 0], { soft: 0.3 });
+  // REC_SHOTS=1: capturas dos quadros-chave (rec_<caso>_<quadro>.png)
+  if (process.env.REC_SHOTS) {
+    for (const [name, x, z, yaw, dir, soft] of [['chao', 1.5, 30, Math.PI, [0, -1], 0], ['escada', -38, 32.4, 0, [0, -1], 0], ['rampa', -31, 21, -Math.PI / 2, [1, 0], 0.3], ['destrocos', -11.5, 39.6, 0, [0, 1], 0], ['parede', -22, 25.5, Math.PI / 2, [1, 0], 0.3]]) {
+      await T(([x, z, yaw, dir, soft]) => {
+        const g = window.__game, a = g.player, S = a.S, V = S.pos.constructor;
+        T.ready(1.5, 30, yaw);
+        const h = g.world.raycast(new V(x, 6, z), new V(0, -1, 0), 10, { ignore: (c) => c.tag === 'actor' });
+        S.pos.set(x, h ? h.point.y + 0.02 : 0.02, z); S.vel.set(0, 0, 0); a.anim.initialized = false; T.step(12);
+        a._knockdown(new V(dir[0], 0, dir[1]).normalize(), 50, { point: a.center.clone(), launch: 1.6 });
+        if (soft) a.rd.start(new V(dir[0] * soft, 0.4, dir[1] * soft), [], 0.5);
+      }, [x, z, yaw, dir, soft]);
+      for (const f of [8, 24, 38, 56, 72, 90]) {
+        const ok = await T((f) => { const a = window.__game.player; for (let i = 0; i < 700; i++) { T.step(1); const R = a.anim.recovery; if (a.S.mode === 'recover' && R && R.frame >= f && !(R.crawl && R.crawl.active)) return true; if (a.S.mode === 'ground' && i > 30) return false; } return false; }, f);
+        if (ok) await shot(`rec_${name}_${String(f).padStart(2, '0')}.png`);
+      }
+    }
+  }
+  Rz.scenarios.recovery = C;
+  for (const [k, r] of Object.entries(C)) log(`  ${k}: ${JSON.stringify(r)}`);
+  const all = Object.values(C);
+  check('recuperação: todas terminam em pé, sem NaN e no chão real (erro < 8 cm)', all.every((r) => r.mode === 'ground' && !r.nan && r.recT && r.endGroundErr != null && r.endGroundErr < 0.08), all.map((r) => [r.mode, r.recT, r.endGroundErr]));
+  check('recuperação: pelve sem saltos (< 9 cm por quadro)', all.every((r) => r.maxJump < 0.09), all.map((r) => r.maxJump));
+  check('recuperação: palma presa no apoio (erro < 12 cm, deslize < 2 cm/quadro; sem apoio firme = rasteja)', all.every((r) => (r.lockN > 0 || r.crawl >= 1) && r.handErr < 0.12 && r.handSlide < 0.02), all.map((r) => [r.lockN, r.handErr, r.handSlide, r.crawl]));
+  check('recuperação: nenhuma mão apoiada em apoio frágil', all.every((r) => !r.rejectedOnHand), all.map((r) => r.rejectedOnHand));
+  check('rampa: reconhecida, ritmo e inclinação compensados', C.rampa.ctx === 'rampa' && C.rampa.slope > 10 && C.rampa.recT > C.chao.recT, { ctx: C.rampa.ctx, slope: C.rampa.slope, t: [C.rampa.recT, C.chao.recT] });
+  const ys = Object.values(C.escada.supY);
+  check('escada: reconhecida e contatos em alturas distintas (> 20 cm)', C.escada.ctx === 'escada' && ys.length >= 3 && Math.max(...ys) - Math.min(...ys) > 0.2, { ctx: C.escada.ctx, supY: C.escada.supY });
+  check('destroços: reconhecidos, apoio frágil testado e rejeitado', C.destrocos.ctx === 'destrocos' && C.destrocos.events.some((e) => e.startsWith('supportTest:fragil')), { ctx: C.destrocos.ctx, ev: C.destrocos.events });
+  check('sem apoio firme: rasteja e replaneja (no máximo 2 ciclos) e levanta', C.destrocos.crawl >= 1 && C.destrocos.crawl <= 2 && C.destrocos.mode === 'ground', { crawl: C.destrocos.crawl, t: C.destrocos.recT });
+  check('parede: apoio na parede detectado e levanta', C.parede.wall && C.parede.mode === 'ground', { wall: C.parede.wall, t: C.parede.recT, ctx: C.parede.ctx });
+  check('perna danificada: perna boa assume (danificada atrás) e propulsores auxiliam', C.perna.legBack > 0.08 && C.perna.thrust > 0.3 && C.perna.recT > C.chao.recT, { legBack: C.perna.legBack, thrust: C.perna.thrust, t: [C.perna.recT, C.chao.recT] });
+}
+
+// ---------- 7) núcleos (cap. 09): ativa, passiva e fases de entrada/sustentação/saída ----------
+if (want('cores')) {
+  log('cenário: núcleos');
+  const R = await page.evaluate(async () => {
+    const g = window.__game, a = g.player, S = a.S, V = S.pos.constructor;
+    const { CoreController } = await import('./js/game/cores.js');
+    const { CORE_BY_ID } = await import('./js/data/equipment.js');
+    const equip = (id) => { T.ready(1.5, 30, Math.PI); a.coreDef = CORE_BY_ID[id]; a.coreCtl = new CoreController(a, CORE_BY_ID[id]); a.sys.coreId = id; a.sys.heatGenMul = 1 - (id === 'cryon' ? 0.15 : 0); a.sys.energy = a.sys.maxEnergy; T.step(5); };
+    const activate = () => { const ok = a.coreCtl.begin(a.sys); if (ok) a._startAction({ kind: 'ability', name: 'ability', frames: 40, event: 18 }); return ok; };
+    const setTemp = (t) => { for (const z of Object.keys(a.sys.T)) a.sys.T[z] = t; };
+    const untilPh = (name, f) => { for (let i = 0; i < 1200; i++) { T.step(1); const p = a.coreCtl.ph; if (p && p.name === name && p.f >= f) return true; } return false; };
+    const M = () => ({ ...Object.fromEntries(Object.entries(a.coreCtl.mech).map(([k, v]) => [k, +v.toFixed(2)])) });
+    const out = {};
+    // IGNIS
+    equip('ignis');
+    { const r = {}; setTemp(45);
+      r.on = activate(); untilPh('entry', 8); r.f8 = M(); untilPh('entry', 29); r.f30 = M();
+      r.mods = { phys: a.coreCtl.dmgMul(50, true), proj: a.coreCtl.dmgMul(50, false), stab: a.coreCtl.stabOutMul(), atk: a.coreCtl.atkSpeedMul(), move: a.coreCtl.moveMul() };
+      const t0 = a.sys.temperature; T.step(120); r.heatRate = +((a.sys.temperature - t0) / 2).toFixed(2);
+      untilPh('exit', 1); setTemp(95); const vEarly = a.coreCtl.mech.vents; T.step(40); r.exit = { ringsAfter: +a.coreCtl.mech.rings.toFixed(2), ventsHot: +a.coreCtl.mech.vents.toFixed(2), vEarly: +vEarly.toFixed(2) };
+      // passiva: calor residual -> energia (retira calor; não passa da energia máxima)
+      setTemp(90); a.sys.energy = 40; a.coreCtl.thermoT = 0; const T0 = a.sys.temperature; T.step(120);
+      r.passive = { gained: +a.coreCtl.thermoT.toFixed(2), tempDrop: +(T0 - a.sys.temperature).toFixed(2) };
+      a.sys.energy = a.sys.maxEnergy; setTemp(90); a.coreCtl.thermoT = 0; T.step(60); r.passiveFull = +a.coreCtl.thermoT.toFixed(3);
+      setTemp(40); a.sys.energy = 40; a.coreCtl.thermoT = 0; T.step(60); r.passiveCold = +a.coreCtl.thermoT.toFixed(3);
+      out.ignis = r; }
+    // CRYON
+    equip('cryon');
+    { const r = {}; setTemp(100); a.sys.energy = a.sys.maxEnergy;
+      const drones = g.enemies.filter((e) => e.slow != null).map((e) => e.slow || 0);
+      r.on = activate(); T.step(20); const tStart = a.sys.temperature; const e0 = a.sys.energy;
+      untilPh('entry', 35); r.f36 = M(); T.step(150);
+      r.drop = +a.coreCtl.cooled.toFixed(1); r.tNow = +a.sys.temperature.toFixed(1);
+      r.hooks = { diss: a.sys.coreDissipMul, wHeat: a.sys.weaponHeatMul }; r.drain = +(a.coreCtl.drained || 0).toFixed(1);
+      r.noSlow = g.enemies.every((e) => !(e.slow > 0));
+      setTemp(30); T.step(60); r.minOp = +a.sys.temperature.toFixed(1); r.tAmb = 28;
+      out.cryon = r; }
+    // VOLTRIX
+    equip('voltrix');
+    { const r = {};
+      r.on = activate(); untilPh('entry', 23); r.f24 = M();
+      r.mods = { move: a.coreCtl.moveMul(), accel: a.coreCtl.accelMul(), dashInt: a.coreCtl.dashIntervalMul(), charges: a.coreCtl.charges };
+      for (let i = 0; i < 420 && a.coreCtl.window > 0; i++) T.step(1);
+      r.after = { regen: a.sys.regenMul, afterT: +a.coreCtl.after.toFixed(1) };
+      // passiva: energia de frenagem/aterrissagem limitada ao gasto
+      a.coreCtl.kinPool = 0; a.sys.energy = 30; a.coreCtl.onSpentMove(12); const g1 = a.coreCtl.onBrake(1), g2 = a.coreCtl.onBrake(1), g3 = a.coreCtl.onBrake(1);
+      r.kin = { g1: +g1.toFixed(1), g2: +g2.toFixed(1), g3: +g3.toFixed(1), total: +(g1 + g2 + g3).toFixed(1) };
+      out.voltrix = r; }
+    // AEGIRON
+    equip('aegiron');
+    { const r = {};
+      r.on = activate(); untilPh('entry', 29); r.f30 = M(); untilPh('sus', 20);
+      r.mods = { red: a.coreCtl.reduction(), stab: a.coreCtl.stabResist(), knock: a.coreCtl.knockMul(), move: a.coreCtl.moveMul(), stance: +a.coreCtl.stanceMul().toFixed(2), barrier: a.coreCtl.barrier };
+      // projeção reduzida: mesmo golpe médio empurra menos
+      const push = () => { S.vel.set(0, 0, 0); a.balance = 56; a.receiveHit({ damage: 10, stab: 40, dir: new V(0, 0, 1), point: a.center.clone(), team: 2, kind: 'impact', hitId: 'tst' + Math.random() }, {}); return Math.hypot(S.vel.x, S.vel.z); };
+      r.pushOn = +push().toFixed(2);
+      for (let i = 0; i < 700 && a.coreCtl.active > 0; i++) T.step(1);
+      T.step(40); r.exit = M(); r.pushOff = +push().toFixed(2);
+      out.aegiron = r; }
+    // NEXORIS
+    equip('nexoris');
+    { const r = {};
+      T.ready(1.5, 36.5, Math.PI / 2);   // barris de metal (x 4–7, z 40) e caixas de madeira (x -5..-2.7, z 23)
+      a.coreCtl = new CoreController(a, CORE_BY_ID.nexoris); a.sys.energy = a.sys.maxEnergy;
+      const metal = g.world.bodies.filter((b) => b.matName === 'metal'), wood = g.world.bodies.filter((b) => b.matName === 'wood');
+      const m0 = metal.map((b) => b.pos.clone()), w0 = wood.map((b) => b.pos.clone());
+      S.yaw = Math.atan2(5.5 - 1.5, 40 - 36.5); T.step(2);
+      r.on = activate(); untilPh('entry', 29); r.f30 = M();
+      T.step(150);
+      r.metalMoved = +Math.max(...metal.map((b, i) => b.pos.distanceTo(m0[i]))).toFixed(2);
+      r.woodMoved = +Math.max(...wood.map((b, i) => b.pos.distanceTo(w0[i]))).toFixed(2);
+      untilPh('exit', 2); r.spinExit = +a.coreCtl.mech.spin.toFixed(2);
+      // passiva: ancoragem só em piso metálico
+      T.ready(26, 22.5, Math.PI); a.coreCtl = new CoreController(a, CORE_BY_ID.nexoris); T.step(10);
+      r.anchorMetal = { mat: a.groundMat, anchored: a.coreCtl.anchored(), knock: a.coreCtl.knockMul(), stab: a.coreCtl.stabResist() };
+      T.ready(1.5, 30, Math.PI); a.coreCtl = new CoreController(a, CORE_BY_ID.nexoris); T.step(10);
+      r.anchorStone = { mat: a.groundMat, anchored: a.coreCtl.anchored() };
+      out.nexoris = r; }
+    // restaura o núcleo original
+    equip(window.__game.save.loadout.core || 'ignis');
+    return out;
+  });
+  Rz.scenarios.cores = R;
+  for (const [k, r] of Object.entries(R)) log(`  ${k}: ${JSON.stringify(r)}`);
+  const I = R.ignis, C = R.cryon, Vx = R.voltrix, A = R.aegiron, N = R.nexoris;
+  check('ignis: entrada em camadas (F8 anéis antes da ventilação; F30 ventilação aberta)', I.on && I.f8.rings > 0.6 && I.f8.vents < 0.15 && I.f30.vents > 0.7, { f8: I.f8, f30: I.f30 });
+  check('ignis: +35% força física (não em projétil), +25% estabilidade, +20% ataque, sem bônus de movimento', Math.abs(I.mods.phys - 1.35) < 1e-6 && I.mods.proj === 1 && Math.abs(I.mods.stab - 1.25) < 1e-6 && Math.abs(I.mods.atk - 1.2) < 1e-6 && I.mods.move === 1, I.mods);
+  check('ignis: saída recolhe anéis e mantém ventilação quente', I.exit.ringsAfter < 0.3 && I.exit.ventsHot > 0.5, I.exit);
+  check('ignis: passiva converte calor em energia retirando calor; nada com energia cheia ou frio', I.passive.gained > 1 && I.passive.tempDrop > 0 && I.passiveFull === 0 && I.passiveCold === 0, { p: I.passive, full: I.passiveFull, cold: I.passiveCold });
+  check('cryon: retira até 40 °C (sem passar do mínimo operacional), dissipação +150%, calor das armas −50%', C.on && C.drop >= 30 && C.drop <= 40.01 && C.hooks.diss === 2.5 && C.hooks.wHeat === 0.5 && C.minOp >= C.tAmb - 0.01, C);
+  check('cryon: consome energia durante o efeito e não desacelera inimigos', C.drain > 2 && C.noSlow, { drain: C.drain, noSlow: C.noSlow });
+  check('cryon: entrada F23–36 radiadores expandem', C.f36.radiators > 0.7 && C.f36.pumps > 0.8, C.f36);
+  check('voltrix: +25% velocidade, +40% aceleração, 3 impulsos e intervalo de dash reduzido', Vx.on && Math.abs(Vx.mods.move - 1.25) < 1e-6 && Math.abs(Vx.mods.accel - 1.4) < 1e-6 && Vx.mods.charges === 3 && Vx.mods.dashInt < 1, Vx.mods);
+  check('voltrix: custo posterior de eficiência (recuperação −30% por 6 s)', Vx.after.regen === 0.7 && Vx.after.afterT > 5, Vx.after);
+  check('voltrix: recuperação cinética nunca passa do gasto', Vx.kin.total <= 12 + 1e-6 && Vx.kin.g1 > 0, Vx.kin);
+  check('aegiron: −40% dano, +80% resistência, −50% projeção, −30% mobilidade, base ampliada, sem barreira', A.on && A.mods.red === 0.4 && Math.abs(A.mods.stab - 1.8) < 1e-6 && A.mods.knock === 0.5 && Math.abs(A.mods.move - 0.7) < 1e-6 && A.mods.stance > 1.12 && A.mods.barrier === 0 && A.pushOn > 0 && A.pushOn < A.pushOff * 0.7, { mods: A.mods, push: [A.pushOn, A.pushOff] });
+  check('aegiron: saída libera placas e base', A.exit.plates < 0.2 && A.exit.base < 0.2, A.exit);
+  check('nexoris: atrai metal, não move madeira; anéis invertem na saída', N.on && N.metalMoved > 0.3 && N.woodMoved < 0.05 && N.spinExit < 0, { metal: N.metalMoved, wood: N.woodMoved, spin: N.spinExit });
+  check('nexoris: ancoragem só em piso metálico', N.anchorMetal.anchored && N.anchorMetal.knock < 1 && !N.anchorStone.anchored, { metal: N.anchorMetal, stone: N.anchorStone });
 }
 
 // ---------- 5) qualidade adaptativa ----------

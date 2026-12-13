@@ -30,7 +30,7 @@ export class TouchControls {
   _act(e, act) {
     e.preventDefault(); e.stopPropagation();
     if (this.editing) return;
-    if (act === 'swap') this.input.press('swap'); else if (/^w[123]$/.test(act)) this.input.press(act);
+    if (act === 'swap') this.input.press('swap'); else if (/^w[1234]$/.test(act)) this.input.press(act);
     this._vib(8);
   }
   _down(e, id) {
@@ -55,6 +55,7 @@ export class TouchControls {
       case 'def': I.setTouchHeld('defend', true); break;
       case 'aim': this.aimToggle = !this.aimToggle; I.setTouchHeld('aim', this.aimToggle); break;
       case 'lock': I.press('lock'); break;
+      case 'emo': I.press('emote'); break;
       default: break;
     }
   }

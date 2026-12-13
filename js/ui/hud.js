@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import { ICON, weaponIcon } from './icons.js';
 import { PART_GROUPS, PART_LABELS } from '../game/systems.js';
-import { UI, PORTRAIT, hpState, enState, tpState, prState, preloadKit } from './kit.js';
+import { UI, ICO, PORTRAIT, hpState, enState, tpState, prState, preloadKit } from './kit.js';
 
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const hex = (c) => '#' + c.toString(16).padStart(6, '0');
@@ -18,10 +18,15 @@ export const CONTROL_DEFS = [
   { id: 'def', label: 'DEFESA', icon: 'shield', anchor: 'rb', x: 90, y: 405, d: 135 },
   { id: 'aim', label: 'MIRA', icon: 'aim', anchor: 'rb', x: 95, y: 545, d: 135 },
   { id: 'lock', label: 'TRAVA', icon: 'lock', cls: 'small', anchor: 'rb', x: 265, y: 590, d: 92 },
+  { id: 'emo', label: 'PROVOCAÇÃO', anchor: 'lb', x: 70, y: 430, d: 100 },
   { id: 'joy', anchor: 'lb', x: 175, y: 205, d: 290 },
 ];
-const KIT_BTN = { atk: 'atk_normal', int: 'btn_interagir', jump: 'btn_pulo', dash: 'btn_dash', def: 'btn_defesa', aim: 'btn_base', lock: 'btn_mira' };
+const KIT_BTN = { atk: 'atk_normal', int: 'btn_base', jump: 'btn_base', dash: 'btn_base', def: 'btn_base', aim: 'btn_base', lock: 'btn_base', emo: 'btn_base' };
+// ícones das folhas 22 (combate) sobre a moldura base do kit
+const GLYPH = { int: 'combate/interagir', jump: 'combate/salto', dash: 'combate/dash', def: 'combate/defesa', aim: 'combate/mira', lock: 'combate/travar_alvo', emo: 'combate/provocacao' };
 
+// ícones da folha 27 (estados e alertas) por identificador de aviso
+const WARN_ICO = [[/heat|calor|temp|vent/, 'estado/alerta_superaquecimento'], [/crit|dead|kd/, 'estado/alerta_dano_critico'], [/press/, 'estado/alerta_queda_pressao'], [/energ/, 'estado/alerta_sobrecarga_eletrica'], [/parry/, 'estado/estado_blindagem_ativa'], [/ctr/, 'combate/ataque'], [/lock|alvo/, 'estado/alerta_alvo_travado'], [/cryo|frio/, 'estado/estado_criogenico'], [/obj/, 'mapa/mapa_objetivo'], [/^d_/, 'estado/estado_bloqueado']];
 export class HUD {
   constructor(root, settings, cb = {}) {
     this.settings = settings; this.cb = cb; this.touch = false;
@@ -54,8 +59,10 @@ export class HUD {
     const wp = el('div', 'weapons');
     wp.innerHTML = `<div class="wslots"></div>`;
     this.E.wslots = wp.querySelector('.wslots');
-    const sw = el('button', 'rb swapbtn kit ia', `<span>TROCA<br>DE ARMAS</span>`); sw.style.setProperty('--img', `url(${UI('btn_trocar')})`); sw.style.position = 'relative'; sw.dataset.act = 'swap';
-    wp.appendChild(sw); this.E.swap = sw;
+    const sw = el('button', 'rb swapbtn kit ia', `<img class="gl" src="${ICO('combate/troca_arma')}" alt="" draggable="false"><span>TROCA<br>DE ARMAS</span>`); sw.style.setProperty('--img', `url(${UI('btn_base')})`); sw.style.position = 'relative'; sw.dataset.act = 'swap';
+    // desarmado (4º encaixe): chip compacto sob o botão de troca, fora da área do joystick
+    const col = el('div', 'wcol'); col.appendChild(sw); const fist = el('div', 'wfist'); col.appendChild(fist);
+    wp.appendChild(col); this.E.swap = sw; this.E.wfist = fist;
     R.appendChild(wp);
     // topo direito
     const tr = el('div', 'topr');
@@ -92,7 +99,7 @@ export class HUD {
       else {
         // botões do kit (01_Botoes / 03_Estados); MIRA usa a base vazia do kit com o ícone do jogo
         const img = KIT_BTN[d.id];
-        b = el('button', `rb ia kit ${d.cls || ''}`, `${img === 'btn_base' && d.icon ? ICON[d.icon] : ''}<span>${d.label}</span>`);
+        b = el('button', `rb ia kit ${d.cls || ''}`, `${GLYPH[d.id] ? `<img class="gl" src="${ICO(GLYPH[d.id])}" alt="" draggable="false">` : img === 'btn_base' && d.icon ? ICON[d.icon] : ''}<span>${d.label}</span>`);
         if (img) b.style.setProperty('--img', `url(${UI(img)})`);
         b.setAttribute('aria-label', d.label);
       }
@@ -101,7 +108,7 @@ export class HUD {
     this.C.ab.insertAdjacentHTML('beforeend', '<div class="ring"></div><div class="chg"></div><div class="sub"></div>');
     this.C.int.insertAdjacentHTML('beforeend', '<div class="sub"></div>');
     this.C.dash.insertAdjacentHTML('beforeend', '<div class="ring"></div>');
-    this.C.atk.insertAdjacentHTML('afterbegin', '<i class="wico"></i>');
+    this.C.atk.insertAdjacentHTML('afterbegin', '<i class="wico"></i><em class="rl"><b></b><u></u></em>');
     addEventListener('resize', () => this.layout());
   }
   applySettings() {
@@ -142,19 +149,22 @@ export class HUD {
   setLoadout(actor, core) {
     this.E.tag.textContent = actor.ch.name;
     this.setPortrait(PORTRAIT(actor.ch.id));
-    const ws = this.E.wslots; ws.innerHTML = '';
+    const ws = this.E.wslots; ws.innerHTML = ''; this.E.wfist.innerHTML = '';
     // placas 06_Armas: o número do encaixe vem desenhado na arte (1 lâmina, 2 fuzil, 3 arma longa)
     const plate = { melee: 'arma_1', rifle: 'arma_2', cannon: 'arma_3' };
     actor.weapons.forEach((w, i) => {
       const kitOk = plate[w.def.kind] === 'arma_' + (i + 1);
-      const b = el('button', 'wslot ia' + (kitOk ? ' kit' : ''), kitOk ? `<i class="cd"></i>` : `${weaponIcon(w.def.kind)}<span class="n">${i + 1}</span><i class="cd"></i>`);
+      const b = el('button', 'wslot ia' + (kitOk ? ' kit' : ''), (kitOk ? `<i class="cd"></i>` : `${weaponIcon(w.def.kind)}<span class="n">${i + 1}</span><i class="cd"></i>`) + '<b class="am"></b>');
       if (kitOk) b.style.backgroundImage = `url(${UI(plate[w.def.kind])})`;
-      b.title = w.def.name; b.dataset.act = 'w' + (i + 1); ws.appendChild(b);
+      b.title = w.def.name; b.dataset.act = 'w' + (i + 1);
+      if (w.unarmed) { b.className = 'wslot fist ia'; b.innerHTML = `${weaponIcon('unarmed')}<span class="n">${i + 1}</span><i class="cd"></i>`; this.E.wfist.appendChild(b); }
+      else ws.appendChild(b);
     });
-    this.E.wslotEls = [...ws.children];
+    this.E.wslotEls = [...ws.children, ...this.E.wfist.children];
     this.C.ab.style.setProperty('--abc', hex(core.color));
-    this.C.ab.style.setProperty('--img', `url(${UI('nuc_' + core.id)})`);
+    this.C.ab.style.setProperty('--img', `url(${UI('btn_base')})`);
     const ico = this.C.ab.querySelector('svg'); if (ico) ico.remove();
+    let gl = this.C.ab.querySelector('img.gl'); if (!gl) { gl = el('img', 'gl'); gl.alt = ''; gl.draggable = false; this.C.ab.prepend(gl); } gl.src = ICO('nucleo/' + core.id);
     this.last = {};
   }
   // ===== atualização por quadro =====
@@ -193,7 +203,20 @@ export class HUD {
     // armas
     const wsl = E.wslotEls || [];
     h.weapons.forEach((w, i) => { const s = wsl[i]; if (!s) return; set('wa' + i, i === h.wi, (v) => s.classList.toggle('on', v)); set('wc' + i, w.cd.toFixed(2), (v) => { s.querySelector('.cd').style.width = (1 - +v) * 100 + '%'; s.querySelector('.cd').style.opacity = +v > 0 ? 1 : 0; }); });
+    // cargas por arma (preservadas na troca) e estado de recarga no encaixe
+    h.weapons.forEach((w, i) => { const s = wsl[i]; if (!s || w.max == null) return; set('am' + i, w.reloadPhase ? '↻' : w.ammo + '', (v) => { const e = s.querySelector('.am'); if (e) { e.textContent = v; e.classList.toggle('zero', v === '0'); } }); });
     const wk = h.weapons[h.wi] ? h.weapons[h.wi].kind : 'melee';
+    // ATAQUE vira RECARREGAR quando a arma está sem cargas; mostra o progresso da recarga
+    const cw = h.weapons[h.wi];
+    // oportunidade de contra-ataque (defesa perfeita): prioridade sobre RECARREGAR; apagado se indisponível
+    const ct = h.counter;
+    const rlSt = ct ? (ct.ok ? 'c1' : 'c0') : h.reload != null ? 'r' + Math.round(h.reload * 40) : cw && cw.max != null && cw.ammo <= 0 ? 'e' : '';
+    set('atkRl', rlSt, (v) => {
+      const e = this.C.atk.querySelector('.rl'), isC = !!v && v[0] === 'c';
+      this.C.atk.classList.toggle('reload', !!v && !isC); this.C.atk.classList.toggle('counter', isC); this.C.atk.classList.toggle('cdim', v === 'c0');
+      e.querySelector('b').textContent = isC ? 'CONTRA-ATAQUE' : v ? 'RECARREGAR' : '';
+      e.querySelector('u').style.width = v && v[0] === 'r' ? (+v.slice(1) / 40 * 100) + '%' : '0%';
+    });
     set('atkIcon', wk, (v) => { this.C.atk.querySelector('.wico').innerHTML = v === 'melee' ? '' : weaponIcon(v); });
     // ataque: estados do kit (normal / pressionado / bloqueado)
     const atkSt = h.booting || h.dead || h.swapping || (a.shutdown && true) ? 'atk_bloq' : this.C.atk.classList.contains('down') ? 'atk_press' : 'atk_normal';
@@ -207,12 +230,13 @@ export class HUD {
     set('abs', ab.cost + ' UE', (v) => { this.C.ab.querySelector('.sub').textContent = v; });
     // interação contextual: indisponível sem alvo
     set('int', h.interact || '', (v) => { this.C.int.classList.toggle('off', !v); this.C.int.querySelector('.sub').textContent = v; });
+    set('fin', !!h.finish, (v) => this.C.int.classList.toggle('fin', v));
     set('dash', h.dashReady, (v) => this.C.dash.classList.toggle('off', !v));
     set('def', h.defending, (v) => this.C.def.classList.toggle('down', v));
     set('aim', !!a.S.aiming, (v) => this.C.aim.classList.toggle('down', v));
     set('lock', !!h.lock, (v) => this.C.lock.classList.toggle('down', v));
     // mira central (armas de distância) e carga do canhão
-    const ranged = wk !== 'melee';
+    const ranged = wk !== 'melee' && wk !== 'unarmed';
     set('cross', ranged ? (a.S.aiming ? 2 : 1) : 0, (v) => { E.cross.classList.toggle('on', v > 0); E.cross.style.opacity = v === 2 ? 0.95 : v === 1 ? 0.35 : 0; });
     set('chg', ((h.charge || 0) * 100).toFixed(0), (v) => E.cross.querySelector('.chg').style.setProperty('--c', v + '%'));
     // retícula de travamento
@@ -222,8 +246,13 @@ export class HUD {
       E.ret.classList.toggle('hidden', !p.vis); E.ret.classList.toggle('acq', h.lock.acq < 1);
       if (p.vis) { E.ret.style.left = p.x + 'px'; E.ret.style.top = p.y + 'px'; }
     } else E.ret.classList.add('hidden');
-    // rótulo do objeto interativo
-    if (a.interactTarget && a.interactTarget.handPoint) {
+    // rótulo do objeto interativo (FINALIZAR tem prioridade e aparece sobre o alvo)
+    if (a.finishTarget) {
+      const lp = a.finishTarget.lockPoint || a.finishTarget.center;
+      const p = this._proj(this._v.copy(lp).setY(lp.y + 0.75), ctx.camera);
+      E.ilabel.classList.toggle('hidden', !p.vis); E.ilabel.classList.add('fin'); if (p.vis) { E.ilabel.style.left = p.x + 'px'; E.ilabel.style.top = p.y + 'px'; E.ilabel.textContent = (this.touch ? '' : '[F] ') + 'FINALIZAR'; }
+    } else if (a.interactTarget && a.interactTarget.handPoint) {
+      E.ilabel.classList.remove('fin');
       const p = this._proj(this._v.copy(a.interactTarget.handPoint).setY(a.interactTarget.handPoint.y + 0.6), ctx.camera);
       E.ilabel.classList.toggle('hidden', !p.vis); if (p.vis) { E.ilabel.style.left = p.x + 'px'; E.ilabel.style.top = p.y + 'px'; E.ilabel.textContent = (this.touch ? '' : '[F] ') + a.interactTarget.label; }
     } else E.ilabel.classList.add('hidden');
@@ -300,7 +329,7 @@ export class HUD {
   // ===== eventos =====
   warn(id, text, kind = '', dur = 1.6) {
     let w = this.warnMap.get(id);
-    if (!w) { w = { el: el('div', 'warn ' + kind, `${ICON.warn}<span></span>`), t: 0 }; this.E.warns.appendChild(w.el); this.warnMap.set(id, w); }
+    if (!w) { const ic = WARN_ICO.find(([re]) => re.test(id)); w = { el: el('div', 'warn ' + kind, `${ic ? `<img src="${ICO(ic[1])}" alt="">` : ICON.warn}<span></span>`), t: 0 }; this.E.warns.appendChild(w.el); this.warnMap.set(id, w); while (this.warnMap.size > 3) { const [k0, w0] = this.warnMap.entries().next().value; w0.el.remove(); this.warnMap.delete(k0); } }
     w.el.querySelector('span').textContent = text; w.t = dur; w.persist = false;
   }
   _state(id, on, text, kind) { const w = this.warnMap.get(id); if (on) { this.warn(id, text, kind, 0.3); this.warnMap.get(id).persist = true; } else if (w && w.persist) w.t = 0; }
@@ -314,7 +343,7 @@ export class HUD {
   _tickDmg(dt) { for (const d of this.dmgPool) { if (d.t <= 0) continue; d.t -= dt; d.y -= dt * 60; d.el.style.left = d.x + 'px'; d.el.style.top = d.y + 'px'; d.el.style.opacity = Math.min(1, d.t * 2.5); if (d.t <= 0) d.el.style.display = 'none'; } }
   hurtFlash(k = 1) { if (this.settings.reduceFlash) k *= 0.4; this.E.vig.style.opacity = Math.min(1, k); this.E.vig.classList.add('on'); clearTimeout(this._vt); this._vt = setTimeout(() => this.E.vig.classList.remove('on'), 90); }
   denied(what) {
-    const T = { energia: 'ENERGIA INSUFICIENTE', calor: 'TEMPERATURA ALTA · AÇÃO BLOQUEADA', pressao: 'PRESSÃO INSUFICIENTE', recarga: 'HABILIDADE EM RECARGA', alvo: 'NENHUM ALVO NO ALCANCE' };
+    const T = { energia: 'ENERGIA INSUFICIENTE', calor: 'TEMPERATURA ALTA · AÇÃO BLOQUEADA', pressao: 'PRESSÃO INSUFICIENTE', recarga: 'HABILIDADE EM RECARGA', alvo: 'NENHUM ALVO NO ALCANCE', linha: 'SEM LINHA DE TIRO' };
     this.warn('d_' + what, T[what] || what.toUpperCase(), what === 'recarga' || what === 'alvo' ? 'info' : '', 1.2);
   }
 }
